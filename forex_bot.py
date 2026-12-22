@@ -1,5 +1,5 @@
 """
-Forex Price-Action Signal Bot — v30.3
+Forex Price-Action Signal Bot — v30.4 (eco)
 FIX 22: POC-інверсія
 FIX 23: soft-log
 FIX 24: трекінг траєкторії
@@ -11,35 +11,33 @@ FIX 29: фіксація драбини в state
 FIX 30: швидкий кулдаун (3 хв) та логіка мартингейлу
 FIX 31: анти-спам — стабільний ключ драбини, захист рівнів (2 год),
         пауза 35 хв після будь-якого WIN, ліміт L1 за годину
-FIX 32: інформативний формат Telegram (клас сигналу, сила зони,
-        тренд M30 + локальний тренд M5, блок "що це значить")
+FIX 32: інформативний формат Telegram
 FIX 33: журнал пише тільки реальні відправлення
-FIX 34: рядок "Відкат M5" показує стан відкату, а не "проти сигналу"
-FIX 35: замок серії — поки по парі є невирішений результат,
-        жодних нових сигналів по цій парі
-FIX 36: крокова машина серії — сигнал тільки від зони поточного кроку
-        (1 -> 2 -> 3, ніколи навпаки); крок росте після LOSS або
-        після пробою зони ціною; WIN закриває серію
-FIX 37: повернені Telegram-попередження про важливі новини
+FIX 34: рядок "Відкат M5" показує стан відкату
+FIX 35: замок серії — поки є невирішений результат, нових сигналів немає
+FIX 36: крокова машина серії (1 -> 2 -> 3, ніколи навпаки)
+FIX 37: Telegram-попередження про важливі новини
 FIX 38: виправлена build_volume_zones — прибрано нескінченний цикл
 FIX 39: heartbeat-рядок у логах кожного циклу
-FIX 40: кінцевий автомат серій (State Machine) — чітка логіка
-        L1 -> L2 -> L3 з таймерами та заморозкою
-FIX 41: Л2 тільки реальний (зона між Л1 і Л3), штучні середини відкидаються
-FIX 42: фільтр MIN_POC_STRENGTH — драбина відкидається якщо POC < 10%
-FIX 43: ДЕННИЙ POC — беремо тільки свічки M5 з початку сьогоднішнього дня
-FIX 44: Фільтр рівномірності драбини — Л2 на 30-70% шляху, мін. 10 піпсів
-FIX 45: Візуальні полиці — Л2 має мати дотики з обох сторін (above/below >= 2)
-FIX 46: Адаптивна ширина зони — мін. 30% ATR, консолідація 3+ свічки
-FIX 47: Виправлено score = 0 (тепер рахується правильно)
-FIX 48: НОВИЙ ДИЗАЙН повідомлень — рамка з кольорових квадратів, прогрес-бари, дашборд
-FIX 49: білий список Medium-новин (claims, crude oil, monetary policy тощо)
-FIX 50: алерт у Telegram, якщо календар новин недоступний >6 год
-FIX 51: ранковий огляд новин на день (~10:00) одним повідомленням
-FIX 52: одне попередження на подію, а не на кожну пару
-FIX 55: ПОСТІЙНИЙ ЛОГ СКАНУВАННЯ — кожен цикл друкує причину по кожній парі
-FIX 56: новинні попередження по всіх подіях вікна за один прохід +
-        адаптивний текст ("щойно вийшла" замість "скоро")
+FIX 40: кінцевий автомат серій (State Machine)
+FIX 41: Л2 тільки реальний (зона між Л1 і Л3)
+FIX 42: фільтр MIN_POC_STRENGTH — POC < 10% відкидається
+FIX 43: ДЕННИЙ POC — тільки свічки M5 з початку дня
+FIX 44: рівномірність драбини — Л2 на 30-70% шляху, мін. 10 піпсів
+FIX 45: візуальні полиці — Л2 з дотиками з обох сторін
+FIX 46: адаптивна ширина зони — мін. 30% ATR, консолідація 3+ свічки
+FIX 47: виправлено score = 0
+FIX 48: новий дизайн повідомлень (рамка, прогрес-бари, дашборд)
+FIX 49: білий список Medium-новин
+FIX 50: алерт, якщо календар новин недоступний >6 год
+FIX 51: ранковий огляд новин на день
+FIX 52: одне попередження на подію
+FIX 55: постійний лог сканування — причина по кожній парі щодня
+FIX 56: новинні попередження по всіх подіях вікна + адаптивний текст
+FIX 57: пульс уві сні — рядок [тиша] кожні 30 хв + [вікно] при прокинанні
+FIX 58: розумний алерт трекінгу — тривога лише якщо сигнали були, а трекінг мовчить
+FIX 59: кеш тренду M30 на 10 хв per pair — половина запитів зникає
+FIX 60: eco-режими — цикл 120 сек, сон 600 сек, коротші періоди свічок
 """
 import csv
 import json
@@ -68,9 +66,11 @@ WORK_START = dtime(10, 0)
 WORK_END = dtime(20, 0)
 
 RUN_MODE = os.environ.get("RUN_MODE", "once")
-CHECK_INTERVAL_SEC = int(os.environ.get("CHECK_INTERVAL_SEC", "60"))
+# FIX 60: eco — цикл 120 сек замість 60
+CHECK_INTERVAL_SEC = int(os.environ.get("CHECK_INTERVAL_SEC", "120"))
 BETWEEN_PAIRS_SLEEP_SEC = 1.0
-OUT_OF_WINDOW_SLEEP_SEC = 300
+# FIX 60: eco — сон поза вікном 600 сек
+OUT_OF_WINDOW_SLEEP_SEC = 600
 MAX_SIGNALS_PER_RUN = 2
 
 TREND_EMA_PERIOD = 200
@@ -129,6 +129,9 @@ MIN_TWO_SIDED_TOUCHES = 2
 MIN_ZONE_WIDTH_ATR = 0.30
 MIN_CANDLES_IN_ZONE = 3
 
+# FIX 59: кеш тренду M30
+TREND_CACHE_MIN = 10
+
 # FIX 48: Константи для нового дизайну
 DIV = "┈" * 22
 MAX_SCORE = 150
@@ -161,6 +164,13 @@ NEWS_MAX_AGE_HOURS = 6
 
 # FIX 55: буфер причин пропуску за поточний цикл
 SCAN_LOG = []
+
+# FIX 59: кеш трендів M30 {pair: (ts, trend, source, er)}
+_TREND_CACHE = {}
+
+# FIX 57: стан сну
+_SLEEP_PRINT_TS = 0.0
+_WAS_ASLEEP = True
 
 TRAJECTORY_POINTS = [2, 4, 6, 8, 10, 12, 14]
 TRACKING_HEALTH_HOURS = 24
@@ -759,7 +769,6 @@ def send_daily_news_calendar(state: dict) -> None:
 
 
 def maybe_send_news_warning(pair: str, event: dict, state: dict) -> None:
-    """FIX 52 + FIX 56: одне попередження на подію, адаптивний текст."""
     key = f"news_{event['title']}_{event['time'].strftime('%Y%m%d%H%M')}"
     if state.get(key):
         return
@@ -843,15 +852,39 @@ def _write_trajectory(traj: dict) -> None:
         w.writerow(row)
 
 
+def _last_sent_signal_ts() -> float:
+    """FIX 58: час останнього рядка журналу з sent=True."""
+    if not os.path.exists(JOURNAL_FILE):
+        return 0.0
+    try:
+        with open(JOURNAL_FILE, "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        for r in reversed(rows[-60:]):
+            if r.get("sent") == "True":
+                dt = datetime.strptime(r["ts"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+                return dt.timestamp()
+    except Exception:
+        pass
+    return 0.0
+
+
 def check_tracking_health(state: dict) -> None:
-    if not os.path.exists(TRAJECTORY_FILE): return
-    age_hours = (time.time() - os.path.getmtime(TRAJECTORY_FILE)) / 3600
-    if age_hours > TRACKING_HEALTH_HOURS and (time.time() - state.get("last_health_alert", 0)) > 86400:
-        if send_telegram_message(f"⚠️ <b>Трекінг не пише {age_hours:.0f} год</b>"):
+    """FIX 25 + FIX 58: тривога лише якщо сигнали були, а трекінг мовчить."""
+    if not os.path.exists(TRAJECTORY_FILE):
+        return
+    last_sent = _last_sent_signal_ts()
+    if last_sent == 0.0:
+        return
+    if os.path.getmtime(TRAJECTORY_FILE) >= last_sent - 60:
+        return
+    if time.time() - last_sent < 30 * 60:
+        return
+    if (time.time() - state.get("last_health_alert", 0)) > 86400:
+        if send_telegram_message(
+            "⚠️ <b>Трекінг не пише</b>: були відправлені сигнали, але "
+            "trajectory_journal не оновився. Перевір бота!"
+        ):
             state["last_health_alert"] = time.time()
-    if age_hours > TRACKING_EMERGENCY_HOURS and (time.time() - state.get("last_emergency_alert", 0)) > 86400:
-        if send_telegram_message(f"🚨 <b>ТРЕКІНГ МЕРТВИЙ >{TRACKING_EMERGENCY_HOURS} год</b>"):
-            state["last_emergency_alert"] = time.time()
 
 
 def send_weekly_tech_report(state: dict) -> None:
@@ -1061,14 +1094,23 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
     if time.time() < frozen_until:
         return _skip(pair, "заморожена після серії")
 
-    df30 = fetch_candles(pair, interval="30m", period="30d")
-    if df30.empty:
-        return _skip(pair, "немає даних M30")
-    trend, source, er = analyze_trend_30m(df30)
-    if trend is None:
-        return _skip(pair, f"— тренд M30: {source}")
+    # FIX 59: кеш тренду M30 на 10 хвилин
+    now_ts = time.time()
+    cached = _TREND_CACHE.get(pair)
+    if cached and now_ts - cached[0] < TREND_CACHE_MIN * 60:
+        trend, source, er = cached[1], cached[2], cached[3]
+        if trend is None:
+            return _skip(pair, f"— тренд M30: {source} (кеш)")
+    else:
+        df30 = fetch_candles(pair, interval="30m", period="14d")
+        if df30.empty:
+            return _skip(pair, "немає даних M30")
+        trend, source, er = analyze_trend_30m(df30)
+        _TREND_CACHE[pair] = (now_ts, trend, source, er)
+        if trend is None:
+            return _skip(pair, f"— тренд M30: {source}")
 
-    df5 = fetch_candles(pair, interval="5m", period="5d")
+    df5 = fetch_candles(pair, interval="5m", period="3d")
     if len(df5) < IMPULSE_LOOKBACK_5M:
         return _skip(pair, "мало даних M5")
 
@@ -1169,12 +1211,12 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
         if time.time() - series_started > L2_TIMEOUT_MIN * 60:
             state[f"{pair}_frozen_until"] = time.time() + FREEZE_MIN * 60
             state[f"{pair}_series_state"] = "SCANNING"
-            print(f"[v30.3] {pair}: таймер Л2 вийшов, серія закрита")
+            print(f"[v30.4] {pair}: таймер Л2 вийшов, серія закрита")
             return _skip(pair, f"{trend} — таймер Л2 вийшов, серія закрита")
         if zone_broken(l2, df5, trend):
             state[f"{pair}_frozen_until"] = time.time() + FREEZE_MIN * 60
             state[f"{pair}_series_state"] = "SCANNING"
-            print(f"[v30.3] {pair}: Л2 пробито, серія закрита")
+            print(f"[v30.4] {pair}: Л2 пробито, серія закрита")
             return _skip(pair, f"{trend} — Л2 пробито, серія закрита")
         if not pending:
             return _skip(pair, f"{trend} [L2_ACTIVE] — немає відкритої угоди L2")
@@ -1185,12 +1227,12 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
         if time.time() - waiting_since > L3_WAIT_MIN * 60:
             state[f"{pair}_frozen_until"] = time.time() + FREEZE_MIN * 60
             state[f"{pair}_series_state"] = "SCANNING"
-            print(f"[v30.3] {pair}: таймер Л3 вийшов, серія закрита")
+            print(f"[v30.4] {pair}: таймер Л3 вийшов, серія закрита")
             return _skip(pair, f"{trend} — таймер Л3 вийшов, серія закрита")
         if zone_broken(l2, df5, trend):
             state[f"{pair}_frozen_until"] = time.time() + FREEZE_MIN * 60
             state[f"{pair}_series_state"] = "SCANNING"
-            print(f"[v30.3] {pair}: Л2 пробито під час очікування Л3, серія закрита")
+            print(f"[v30.4] {pair}: Л2 пробито під час очікування Л3, серія закрита")
             return _skip(pair, f"{trend} — Л2 пробито під час очікування Л3")
         if in_zone(current_price, l3, trend):
             return cand(l3, "L3_ACTIVE")
@@ -1218,7 +1260,6 @@ def run_cycle(state: dict, news_events: list = None) -> None:
             SCAN_LOG.append((pair.replace("=X", ""), f"ПОМИЛКА: {e}"))
         time.sleep(BETWEEN_PAIRS_SLEEP_SEC)
 
-    # FIX 55: постійний лог сканування — видно кожну пару і причину
     ts = datetime.now(TZ).strftime("%H:%M")
     print(f"[скан {ts}] старт: {len(PAIRS)} пар")
     for clean, reason in SCAN_LOG:
@@ -1322,12 +1363,21 @@ def process_outcomes(state: dict) -> None:
 
 
 def main_loop() -> None:
+    global _SLEEP_PRINT_TS, _WAS_ASLEEP
     state = load_state()
     while True:
         try:
             if not in_trading_window():
+                # FIX 57: пульс уві сні
+                _WAS_ASLEEP = True
+                if time.time() - _SLEEP_PRINT_TS > 1800:
+                    print(f"[тиша] {datetime.now(TZ).strftime('%d.%m %H:%M')} — поза вікном 10:00–20:00, сплю; прокинусь Пн-Пт о 10:00")
+                    _SLEEP_PRINT_TS = time.time()
                 time.sleep(OUT_OF_WINDOW_SLEEP_SEC)
                 continue
+            if _WAS_ASLEEP:
+                print(f"[вікно] {datetime.now(TZ).strftime('%d.%m %H:%M')} — ринок відкрит, починаю сканування")
+                _WAS_ASLEEP = False
             process_outcomes(state)
             process_trajectory(state)
             news_events = fetch_high_impact_events()
