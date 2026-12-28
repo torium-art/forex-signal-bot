@@ -1,38 +1,20 @@
 """
-Forex Price-Action Signal Bot — v31a (honest accounting)
-Уся історія FIX 22-60 лишається чинною (див. v30.4). Нове:
-FIX 61: outcomes і trajectory обробляються і ПОЗА торговим вікном; ціна експірації
-        береться ТІЛЬКИ з закритої M5-свічки, що містить expiry_ts (epoch UTC);
-        вікно напіввідкрите: о 20:00 нових сигналів немає, облік триває.
-FIX 62: валідатор ціни sane_price (0/None/NaN/±5%); точна рівність входу й виходу = UNKNOWN.
-FIX 63: retry з backoff 30/60/120/300/300 БЕЗ зсування експірації; після 5 спроб
-        outcome = UNKNOWN + пара звільняється (SCANNING + freeze); UNKNOWN не входить
-        у winrate і не просуває мартингейл.
-FIX 64: series_id — outcome змінює стан серії лише за збігу id; старі pending = legacy.
-FIX 65: відновлена мертва гілка: у L2_ACTIVE без відкритої L2 сигнал L2 дається на дотику.
-FIX 66: outbox-intent перед Telegram POST; коміт стану після підтвердження; журнали
-        ідемпотентні (дедуп по signal_id/outcome_id); на рестарті SENDING -> SEND_UNKNOWN.
-FIX 67: прапорець CPI ставиться лише за датою сигналу (Kyiv), а не за весь тиждень.
-FIX 68: щоденний звіт рахує лише sent=True; UNKNOWN показується окремо, поза winrate.
-FIX 69: прибрано мертві константи; LEVEL_REPEAT_MIN=120 став справжнім гейтом (0=вимк.);
-        нові мітки часу сигналів = epoch UTC.
-FIX 70: валідатор фрейму + свіжість фіда (stale/naive/dup/future/envelope);
-        M5 <= 690 c, M30 <= 3900 c; усі пари stale одразу -> алерт «фід замер».
-FIX 71: траєкторія: точка валідна у вікні [due-60c, due+600c] з записом lag_sec,
-        поза ним UNKNOWN; адаптивний сон 120 c, поки є pending.
-FIX 72: provenance-колонки outcomes (outcome_id, signal_id, series_id, expiry_ts,
-        expected_bar_open_ts, bar_close_ts, source, sample_lag_sec, reason);
-        атомарна міграція заголовків CSV при старті.
-FIX 73: signal_sent anchor (Telegram message_id/date) зберігається окремо;
-        broker_entry_ts свідомо None — ручний клік бот не бачить.
+Forex Price-Action Signal Bot — v31b (honest accounting + visual cards + github sync)
+Уся історія FIX 22-60 лишається чинною (див. v30.4).
+FIX 61-73: чесний облік (v31a)
+FIX 74: PNG-карта M5 у Telegram (Pillow)
+FIX 75: авто-пуш журналів у GitHub через Contents API (раз на годину)
 """
+import base64
 import csv
+import hashlib
 import json
 import math
 import os
 import time
 import uuid
 from datetime import datetime, time as dtime, timedelta, timezone
+from io import BytesIO
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -40,8 +22,16 @@ import pandas as pd
 import yfinance as yf
 import requests
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_OK = True
+except Exception:
+    PIL_OK = False
+
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "PASTE_YOUR_TOKEN_HERE")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "PASTE_YOUR_CHAT_ID_HERE")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "torium-art/forex-signal-bot")
 
 PAIRS = [
     "AUDCAD=X", "AUDCHF=X", "AUDUSD=X", "AUDJPY=X",
@@ -59,7 +49,7 @@ RUN_MODE = os.environ.get("RUN_MODE", "once")
 CHECK_INTERVAL_SEC = int(os.environ.get("CHECK_INTERVAL_SEC", "120"))
 BETWEEN_PAIRS_SLEEP_SEC = 1.0
 OUT_OF_WINDOW_SLEEP_SEC = 600
-SLEEP_PENDING_SEC = 120          # FIX 71: сон з pending-ами коротший
+SLEEP_PENDING_SEC = 120
 MAX_SIGNALS_PER_RUN = 2
 
 TREND_EMA_PERIOD = 200
@@ -91,7 +81,7 @@ SIGNAL_COOLDOWN_MIN = 3
 BREAKOUT_RANGE_MULT = 1.8
 BREAKOUT_LOOKBACK = 20
 
-LEVEL_REPEAT_MIN = 120           # FIX 69: реальний гейт повтору рівня (0 = вимк.)
+LEVEL_REPEAT_MIN = 120
 MAX_L1_PER_HOUR = 4
 
 LEVEL_EXPIRY_BASE_MIN = 5
@@ -114,7 +104,6 @@ MIN_CANDLES_IN_ZONE = 3
 
 TREND_CACHE_MIN = 10
 
-# FIX 63/70/71: облік і свіжість
 OUTCOME_BACKOFF = [30, 60, 120, 300, 300]
 OUTCOME_GRACE_SEC = 90
 STALE_M5_SEC = 690
@@ -123,6 +112,10 @@ TRAJ_EARLY_SEC = 60
 TRAJ_LATE_SEC = 600
 TRAJ_MAX_ATTEMPTS = 3
 PRICE_BAND = 0.05
+
+# FIX 75: GitHub sync
+GITHUB_PUSH_INTERVAL_SEC = 3600
+GITHUB_PUSH_FILES = ["signals_journal.csv", "outcomes_journal.csv", "trajectory_journal.csv"]
 
 DIV = "┈" * 22
 MAX_SCORE = 150
@@ -212,7 +205,6 @@ def save_state(state: dict) -> None:
 
 
 def ensure_csv_columns(path: str, fields: list) -> None:
-    """FIX 72: атомарна міграція заголовків CSV (старі рядки зберігаються)."""
     if not os.path.exists(path):
         return
     try:
@@ -236,7 +228,7 @@ def ensure_csv_columns(path: str, fields: list) -> None:
 
 
 # ============================================================
-# FIX 70: валідатор даних і свіжість
+# FIX 70: валідатор даних
 # ============================================================
 def validate_frame(df: pd.DataFrame) -> str:
     if df is None or df.empty:
@@ -305,7 +297,7 @@ def fetch_fast_price(pair: str):
 
 
 # ============================================================
-# АТР / тренд / профіль (логіка v30.4 без змін)
+# АТР / тренд / профіль
 # ============================================================
 def compute_atr(df: pd.DataFrame, period: int = 14) -> float:
     if len(df) < period:
@@ -339,7 +331,6 @@ def classify_strength(strength: float) -> str:
 
 
 def is_cpi_day_at(news_events, now_dt: datetime) -> bool:
-    """FIX 67: CPI лише якщо подія того самого локального дня (Kyiv)."""
     today = now_dt.strftime("%Y-%m-%d")
     for ev in news_events:
         if ev.get("currency") != "USD" or "CPI" not in ev.get("title", ""):
@@ -495,18 +486,21 @@ def build_volume_zones(cells, max_width):
         for piece in pieces:
             lo_i, hi_i = piece[0], piece[-1]
             zone_vol = sum(raw[k] for k in piece)
-            zones.append({"lo": cells[lo_i]["lo"], "hi": cells[hi_i]["hi"],
-                          "touches": sum(cells[k]["touches"] for k in piece),
-                          "above": sum(cells[k]["above"] for k in piece),
-                          "below": sum(cells[k]["below"] for k in piece),
-                          "share": zone_vol / total})
+            zones.append({
+                "lo": cells[lo_i]["lo"], "hi": cells[hi_i]["hi"],
+                "center": (cells[lo_i]["lo"] + cells[hi_i]["hi"]) / 2,
+                "touches": sum(cells[k]["touches"] for k in piece),
+                "above": sum(cells[k]["above"] for k in piece),
+                "below": sum(cells[k]["below"] for k in piece),
+                "share": zone_vol / total
+            })
         i = j + 1
     return zones
 
 
 def _mk_level(idx: int, z: dict, is_poc: bool) -> dict:
     expiry = LEVEL_EXPIRY_POC_MIN if is_poc else (LEVEL_EXPIRY_BASE_MIN if idx == 1 else LEVEL_EXPIRY_MID_MIN)
-    return {"level": idx, "lo": z["lo"], "hi": z["hi"], "center": (z["lo"] + z["hi"]) / 2,
+    return {"level": idx, "lo": z["lo"], "hi": z["hi"], "center": z["center"],
             "strength": z["share"], "above": z["above"], "below": z["below"],
             "is_poc": is_poc, "expiry_min": expiry}
 
@@ -571,9 +565,10 @@ def build_entry_ladder(window_profile: pd.DataFrame, trend: str, pair: str):
     if not path:
         return []
     l1 = path[0]
-    l2_candidates = [z for z in path[1:]
-                     if (l1["center"] > z["center"] > poc["center"]) if trend == "BUY"
-                     else (l1["center"] < z["center"] < poc["center"])]
+    if trend == "BUY":
+        l2_candidates = [z for z in path[1:] if l1["center"] > z["center"] > poc["center"]]
+    else:
+        l2_candidates = [z for z in path[1:] if l1["center"] < z["center"] < poc["center"]]
     if not l2_candidates:
         return []
     l2 = max(l2_candidates, key=lambda z: z["share"])
@@ -651,10 +646,9 @@ def l1_recent_count(state: dict) -> int:
 
 
 # ============================================================
-# FIX 66: Telegram + outbox
+# Telegram + outbox (FIX 66/73/74)
 # ============================================================
 def send_telegram_message(html_text: str):
-    """Повертає (ok, meta). meta містить message_id/date = signal_sent anchor (FIX 73)."""
     if not in_trading_window():
         print("[Telegram] пропущено — поза торговим вікном")
         return False, {}
@@ -675,6 +669,26 @@ def send_telegram_message(html_text: str):
         return True, {}
 
 
+def send_telegram_photo(image_bytes: bytes, caption: str = "") -> bool:
+    """FIX 74: відправляє PNG як фото. Повертає True/False, падіння не критичне."""
+    if not PIL_OK or not image_bytes:
+        return False
+    if not in_trading_window():
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
+    try:
+        resp = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+                             files={"photo": ("signal.png", image_bytes, "image/png")},
+                             timeout=20)
+        if resp.status_code != 200:
+            print(f"[Telegram photo error] {resp.status_code}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Telegram photo error] {e}")
+        return False
+
+
 def outbox_add(state: dict, signal_id: str, payload: dict) -> None:
     state.setdefault("outbox", []).append(
         {"id": signal_id, "status": "SENDING", "ts": time.time(), "payload": payload})
@@ -691,7 +705,6 @@ def outbox_set(state: dict, signal_id: str, status: str, meta: dict = None) -> N
 
 
 def startup_recovery(state: dict) -> None:
-    """FIX 66: SENDING -> SEND_UNKNOWN; SENT без рядка журналу -> дописати."""
     for ob in state.get("outbox", []):
         if ob["status"] == "SENDING":
             ob["status"] = "SEND_UNKNOWN"
@@ -705,7 +718,7 @@ def startup_recovery(state: dict) -> None:
 
 
 # ============================================================
-# Журнали (ідемпотентні, FIX 66/72)
+# Журнали (ідемпотентні)
 # ============================================================
 def _tail_ids(path: str, id_field: str, n: int = 400) -> set:
     if not os.path.exists(path):
@@ -751,7 +764,7 @@ def outcome_write(row: dict) -> None:
 
 
 # ============================================================
-# НОВИНИ (v30.4 без змін)
+# НОВИНИ
 # ============================================================
 def _news_event_ok(e: dict) -> bool:
     imp = e.get("impact")
@@ -857,7 +870,6 @@ def maybe_send_news_warning(pair: str, event: dict, state: dict) -> None:
 
 
 def feed_frozen_alert(state: dict) -> None:
-    """FIX 70: усі пари stale одночасно = фід замер."""
     if not in_trading_window() or len(SCAN_STALE) < len(PAIRS):
         return
     if (time.time() - state.get("last_feed_alert", 0)) > 86400:
@@ -872,7 +884,6 @@ def feed_frozen_alert(state: dict) -> None:
 # FIX 61: ціна експірації із закритої M5-свічки
 # ============================================================
 def close_for_expiry(pair: str, expiry_ts: float):
-    """Повертає ((close, bar_open, bar_close), err). Тільки закритий бар, що містить expiry."""
     df = fetch_candles(pair, "5m", "1d")
     err = validate_frame(df)
     if err:
@@ -906,7 +917,7 @@ def finalize_outcome(state: dict, o: dict, result: str, exit_price, bar_open, ba
     print(f"[результат] {pair} {o['dir']} L{o.get('level')}: {result}"
           + (f" ({reason})" if reason else ""))
     if not sid_ok:
-        return  # legacy/orphan: статистика є, автомат не чіпаємо
+        return
     level = o.get("level", 1)
     if result == "WIN":
         state[f"{pair}_frozen_until"] = now + FREEZE_MIN * 60
@@ -925,7 +936,7 @@ def finalize_outcome(state: dict, o: dict, result: str, exit_price, bar_open, ba
             state[f"{pair}_series_state"] = "SCANNING"
             state[f"{pair}_series_id"] = None
             state[f"{pair}_done_sig"] = o.get("sig", "")
-    else:  # UNKNOWN: серія закрита, мартингейл НЕ просувається
+    else:
         state[f"{pair}_frozen_until"] = now + FREEZE_MIN * 60
         state[f"{pair}_series_state"] = "SCANNING"
         state[f"{pair}_series_id"] = None
@@ -1049,7 +1060,7 @@ def _write_trajectory(t: dict) -> None:
 
 
 # ============================================================
-# ЗВІТИ (FIX 68)
+# ЗВІТИ
 # ============================================================
 def send_daily_report(state: dict) -> None:
     now = datetime.now(TZ)
@@ -1088,7 +1099,208 @@ def send_weekly_tech_report(state: dict) -> None:
 
 
 # ============================================================
-# ДИЗАЙН ПОВІДОМЛЕНЬ (v30.4, FIX 48)
+# FIX 74: PNG-карта M5 у Telegram
+# ============================================================
+def _load_font(size: int):
+    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                 "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"):
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def volatility_label(atr_ratio: float) -> tuple:
+    if atr_ratio < 0.75:
+        return "слабка", "#9E9E9E"
+    elif atr_ratio < 1.10:
+        return "помірна", "#66BB6A"
+    elif atr_ratio < 1.40:
+        return "висока", "#FFA726"
+    return "дуже висока", "#EF5350"
+
+
+def render_signal_card(df5: pd.DataFrame, ladder: list, entry_price: float,
+                      trend: str, level_idx: int, pair: str) -> bytes:
+    """Повертає PNG у байтах або b'' якщо Pillow недоступний."""
+    if not PIL_OK or df5.empty or not ladder:
+        return b""
+    try:
+        width, height = 1400, 850
+        bg = "#1E1E1E"
+        img = Image.new("RGB", (width, height), bg)
+        draw = ImageDraw.Draw(img)
+
+        font_big = _load_font(22)
+        font_mid = _load_font(18)
+        font_sm = _load_font(14)
+        font_label = _load_font(16)
+
+        # Свічки
+        chart_left, chart_right = 40, 1080
+        chart_top, chart_bottom = 90, 720
+        n_candles = min(len(df5), 120)
+        candles = df5.tail(n_candles)
+        price_min = float(candles["Low"].min())
+        price_max = float(candles["High"].max())
+        price_pad = (price_max - price_min) * 0.08
+        price_min -= price_pad
+        price_max += price_pad
+        candle_w = (chart_right - chart_left) / n_candles
+
+        def y_for(p):
+            return chart_top + (chart_bottom - chart_top) * (1 - (p - price_min) / (price_max - price_min))
+
+        # Зони (під свічками)
+        zone_colors = {
+            1: ("#2196F3", "L1"),
+            2: ("#FF9800", "L2"),
+            3: ("#4CAF50", "POC"),
+        }
+        for lvl in ladder:
+            col, lbl = zone_colors[lvl["level"]]
+            y1 = y_for(lvl["hi"])
+            y2 = y_for(lvl["lo"])
+            draw.rectangle([(chart_left, y1), (chart_right, y2)], fill=col + "55", outline=col)
+            draw.text((chart_right + 8, (y1 + y2) / 2 - 10),
+                      f"{lbl}\n{lvl['lo']:.5f}\n{lvl['hi']:.5f}", fill=col, font=font_sm)
+
+        # Свічки
+        for i, (_, c) in enumerate(candles.iterrows()):
+            x = chart_left + i * candle_w + candle_w / 2
+            color = "#26A69A" if c["Close"] >= c["Open"] else "#EF5350"
+            body_top = y_for(max(c["Open"], c["Close"]))
+            body_bot = y_for(min(c["Open"], c["Close"]))
+            body_h = max(1, body_bot - body_top)
+            draw.line([(x, y_for(c["High"])), (x, y_for(c["Low"]))], fill=color, width=1)
+            draw.rectangle([(x - candle_w * 0.35, body_top),
+                            (x + candle_w * 0.35, body_top + body_h)], fill=color)
+
+        # Лінія входу
+        y_entry = y_for(entry_price)
+        draw.line([(chart_left, y_entry), (chart_right, y_entry)], fill="white", width=2)
+        draw.text((chart_right + 8, y_entry - 10), f"ВХІД\n{entry_price:.5f}",
+                  fill="white", font=font_label)
+
+        # Поточна ціна (останній close)
+        cur = float(candles["Close"].iloc[-1])
+        y_cur = y_for(cur)
+        draw.ellipse([(chart_right - 10, y_cur - 6), (chart_right + 2, y_cur + 6)],
+                     fill="yellow", outline="white")
+        draw.text((chart_left + 8, y_cur - 22), f"Зараз: {cur:.5f}",
+                  fill="yellow", font=font_label)
+
+        # Volume profile (дзеркально, основа до графіка)
+        vp_left, vp_right = 1110, 1380
+        cells = compute_volume_profile(candles, price_min + price_pad, price_max - price_pad)
+        vols = [c["vol"] for c in cells]
+        max_vol = max(vols) if vols and max(vols) > 0 else 1.0
+        for i, cell in enumerate(cells):
+            y1 = y_for(cell["hi"])
+            y2 = y_for(cell["lo"])
+            w = vols[i] / max_vol * (vp_right - vp_left - 10)
+            color = "#FF9800" if vols[i] > max_vol * 0.7 else "#2196F3"
+            draw.rectangle([(vp_right - w, y1), (vp_right, y2)], fill=color + "BB")
+        draw.text((vp_left + 30, chart_top - 22), "Об'єм", fill="white", font=font_label)
+
+        # Шапка
+        clean_pair = pair.replace("=X", "")
+        direction_txt = "BUY (CALL)" if trend == "BUY" else "SELL (PUT)"
+        time_str = datetime.now(TZ).strftime("%H:%M")
+        level = next((l for l in ladder if l["level"] == level_idx), ladder[0])
+        expiry = level["expiry_min"]
+        header = f"{clean_pair} · {direction_txt} · Рівень L{level_idx} · {expiry} хв · {time_str} Kyiv"
+        draw.text((40, 15), header, fill="white", font=font_big)
+
+        zone_strength = float(level["strength"]) * 100
+        info2 = f"Сила зони: {zone_strength:.1f}%  ·  "
+        draw.text((40, 45), info2, fill="#AAAAAA", font=font_mid)
+
+        # Волатильність
+        atr = compute_atr(candles, 14)
+        atr_avg = compute_atr(candles, 20) if len(candles) >= 20 else atr
+        atr_ratio = atr / atr_avg if atr_avg > 0 else 1.0
+        vol_label, vol_color = volatility_label(atr_ratio)
+        draw.text((40, height - 55),
+                  f"Волатильність: {vol_label} (ATR ratio {atr_ratio:.2f})",
+                  fill=vol_color, font=font_mid)
+        draw.text((40, height - 30),
+                  f"Драбина: L1 ({ladder[0]['lo']:.5f}-{ladder[0]['hi']:.5f})  "
+                  f"L2 ({ladder[1]['lo']:.5f}-{ladder[1]['hi']:.5f})  "
+                  f"POC ({ladder[2]['lo']:.5f}-{ladder[2]['hi']:.5f})",
+                  fill="#AAAAAA", font=font_sm)
+
+        buf = BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+    except Exception as e:
+        print(f"[карта] помилка рендеру: {e}")
+        return b""
+
+
+# ============================================================
+# FIX 75: авто-пуш журналів у GitHub
+# ============================================================
+def push_journal_to_github(filename: str, state: dict) -> None:
+    if not GITHUB_TOKEN:
+        return
+    path = os.path.join(BASE_DIR, filename)
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "rb") as f:
+            local_bytes = f.read()
+        local_sha1 = hashlib.sha1(f"blob {len(local_bytes)}\0".encode() + local_bytes).hexdigest()
+
+        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{filename}"
+        headers = {"Authorization": f"token {GITHUB_TOKEN}",
+                   "Accept": "application/vnd.github.v3+json"}
+        get_resp = requests.get(api_url, headers=headers, timeout=15)
+        remote_sha = None
+        if get_resp.status_code == 200:
+            remote_data = get_resp.json()
+            remote_sha = remote_data.get("sha")
+            try:
+                remote_bytes = base64.b64decode(remote_data.get("content", ""))
+                remote_sha1 = hashlib.sha1(f"blob {len(remote_bytes)}\0".encode() + remote_bytes).hexdigest()
+                if remote_sha1 == local_sha1:
+                    return
+            except Exception:
+                pass
+        elif get_resp.status_code != 404:
+            return
+
+        payload = {
+            "message": f"auto-sync {filename} {datetime.now(TZ).strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(local_bytes).decode("ascii"),
+        }
+        if remote_sha:
+            payload["sha"] = remote_sha
+        resp = requests.put(api_url, headers=headers, json=payload, timeout=20)
+        if resp.status_code in (200, 201):
+            state[f"gh_sync_{filename}"] = time.time()
+        elif resp.status_code in (409, 429):
+            pass
+    except Exception as e:
+        print(f"[github sync] {filename}: {e}")
+
+
+def push_all_journals(state: dict) -> None:
+    last_push = state.get("gh_last_push_ts", 0)
+    if time.time() - last_push < GITHUB_PUSH_INTERVAL_SEC:
+        return
+    if not in_trading_window() and (time.time() - last_push) < 6 * 3600:
+        return
+    for fn in GITHUB_PUSH_FILES:
+        push_journal_to_github(fn, state)
+    state["gh_last_push_ts"] = time.time()
+
+
+# ============================================================
+# ДИЗАЙН ПОВІДОМЛЕНЬ
 # ============================================================
 def _vis_len(t: str) -> int:
     return sum(2 if ord(c) >= 0x2100 else 1 for c in t)
@@ -1167,7 +1379,7 @@ def format_signal(pair: str, trend: str, price: float, level: dict, breakout: bo
 
 
 # ============================================================
-# ОЦІНКА ПАРИ (FIX 64/65/70)
+# ОЦІНКА ПАРИ
 # ============================================================
 def _skip(pair: str, reason: str, stale: bool = False):
     SCAN_LOG.append((pair.replace("=X", ""), reason))
@@ -1295,7 +1507,8 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
                 "hour_utc": now_dt.astimezone(ZoneInfo("UTC")).hour,
                 "day_of_week": now_dt.weekday(),
                 "is_cpi_day": is_cpi_day_at(news_events, now_dt),
-                "next_state": next_state}
+                "next_state": next_state,
+                "ladder": ladder, "df5": df5}
 
     if series_state == "SCANNING":
         if not in_zone(current_price, l1, trend):
@@ -1308,7 +1521,7 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
 
     if series_state == "L1_ACTIVE":
         if not _pending_for(state, pair, 1, series_id):
-            state[f"{pair}_series_state"] = "SCANNING"   # самолікування orphan-стану
+            state[f"{pair}_series_state"] = "SCANNING"
             return _skip(pair, f"{trend} [L1_ACTIVE] — немає угоди L1, стан скинуто")
         if in_zone(current_price, l2, trend):
             return cand(l2, "L2_ACTIVE")
@@ -1330,7 +1543,6 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
             if in_zone(current_price, l3, trend):
                 return cand(l3, "L3_ACTIVE")
             return _skip(pair, f"{trend} [L2_ACTIVE] — ціна поза зоною L3 ({l3['lo']:.5f}–{l3['hi']:.5f})")
-        # FIX 65: відновлена гілка — L1 програв, L2 ще не відправлений
         if in_zone(current_price, l2, trend):
             if not approach_ok(df5, l2, trend):
                 return _skip(pair, f"{trend} [L2_ACTIVE] — у зоні L2, але немає підходу")
@@ -1362,7 +1574,7 @@ def evaluate_pair(pair: str, state: dict, news_events: list):
 
 
 # ============================================================
-# ЦИКЛ (FIX 66/69)
+# ЦИКЛ
 # ============================================================
 def run_cycle(state: dict, news_events: list = None) -> None:
     if news_events is None:
@@ -1425,9 +1637,20 @@ def run_cycle(state: dict, news_events: list = None) -> None:
             "is_cpi_day": c.get("is_cpi_day", False),
             "signal_id": signal_id, "series_id": series_id,
             "sent_epoch": int(now), "message_id": ""}
+
         outbox_add(state, signal_id, payload)
         ok, meta = send_telegram_message(msg)
         outbox_set(state, signal_id, "SENT" if ok else "SEND_FAILED", meta)
+
+        # FIX 74: PNG-карта слідом за текстом (не критично)
+        if ok and PIL_OK:
+            try:
+                img_bytes = render_signal_card(c["df5"], c["ladder"], c["entry"],
+                                                c["trend"], lvl["level"], pair)
+                if img_bytes:
+                    send_telegram_photo(img_bytes, caption=f"{pair.replace('=X','')} · L{lvl['level']}")
+            except Exception as e:
+                print(f"[карта] {e}")
 
         if ok:
             payload["message_id"] = meta.get("message_id", "")
@@ -1463,7 +1686,7 @@ def run_cycle(state: dict, news_events: list = None) -> None:
 
 
 # ============================================================
-# ГОЛОВНИЙ ЦИКЛ (FIX 61/71)
+# ГОЛОВНИЙ ЦИКЛ
 # ============================================================
 def main_loop() -> None:
     global _SLEEP_PRINT_TS, _WAS_ASLEEP
@@ -1472,9 +1695,11 @@ def main_loop() -> None:
     ensure_csv_columns(JOURNAL_FILE, JOURNAL_FIELDS)
     ensure_csv_columns(OUTCOMES_FILE, OUTCOME_FIELDS)
     ensure_csv_columns(TRAJECTORY_FILE, TRAJECTORY_FIELDS)
+    print(f"[v31] старт | Pillow: {'OK' if PIL_OK else 'НІ (без карти)'} | "
+          f"GitHub token: {'OK' if GITHUB_TOKEN else 'НІ (без синхронізації)'}")
     while True:
         try:
-            process_outcomes(state)      # FIX 61: завжди, незалежно від вікна
+            process_outcomes(state)
             process_trajectory(state)
             if in_trading_window():
                 if _WAS_ASLEEP:
@@ -1497,6 +1722,7 @@ def main_loop() -> None:
                     print(f"[тиша] {datetime.now(TZ).strftime('%d.%m %H:%M')} — поза вікном 10:00–20:00, "
                           f"сплю; облік результатів триває")
                     _SLEEP_PRINT_TS = time.time()
+            push_all_journals(state)
             save_state(state)
         except Exception as e:
             print(f"[Помилка] {e}")
